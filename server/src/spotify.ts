@@ -1,7 +1,7 @@
 /*
  * Spotify Play Tracker - tracks your Spotify listening history, with full
  * per-playlist session reports.
- * Copyright (C) 2026 Robert Dreyer
+ * Copyright (C) 2026 Robert W Dreyer
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -38,6 +38,15 @@
 // Spotify serves an ad, the payload carries no track item, which the
 // hosted version's poll agent also had to be taught to distinguish from
 // "nothing playing".
+//
+// Stripped metadata (2026-12-18): Spotify started stripping the track
+// metadata from now-playing responses — the item can arrive with only
+// its URI/URL and duration_ms 0, no name, no artists. That used to be
+// exactly what an ad looked like, so real tracks were misread as ads
+// and nothing was logged. An item with a non-ad URI is now always a
+// real track; missing fields are resolved here via GET
+// /v1/tracks/{id} (or /v1/episodes/{id}), and recordPlay additionally
+// resolves title/artists/artwork from the track page's meta tags.
 
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
@@ -61,6 +70,9 @@ export type Observation =
       status: "connected";
       ad_playing?: false;
       track_uri: string;
+      // May be "" when Spotify stripped the metadata and resolution
+      // failed; recordPlay resolves it or logs an "Unknown track"
+      // placeholder that a later poll backfills.
       track_name: string;
       artists: string;
       spotify_url: string | null;
@@ -196,6 +208,75 @@ async function fetchPlaylistName(
   return null;
 }
 
+interface TrackDetails {
+  name: string | null;
+  artists: string | null;
+  durationMs: number | null;
+  isExplicit: boolean | null;
+  spotifyUrl: string | null;
+}
+
+// Resolves a track/episode whose now-playing item arrived with its
+// metadata stripped (no name/artists, duration_ms 0) via the catalog
+// endpoint for its URI type. Best-effort: nulls on any failure, and
+// recordPlay's own resolution (history cache, then track-page meta
+// tags) still applies.
+async function fetchTrackDetails(
+  uri: string,
+  token: string,
+): Promise<TrackDetails> {
+  const empty: TrackDetails = {
+    name: null,
+    artists: null,
+    durationMs: null,
+    isExplicit: null,
+    spotifyUrl: null,
+  };
+  const match = uri.match(/^spotify:(track|episode):([A-Za-z0-9]+)$/);
+  if (!match) return empty;
+  const endpoint = match[1] === "episode" ? "episodes" : "tracks";
+  try {
+    const res = await fetch(
+      `https://api.spotify.com/v1/${endpoint}/${match[2]}`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    if (!res.ok) return empty;
+    const data: unknown = await res.json();
+    if (data === null || typeof data !== "object") return empty;
+    const record = data as Record<string, unknown>;
+    const artistsRaw = Array.isArray(record.artists) ? record.artists : [];
+    const artists = artistsRaw
+      .map((a) =>
+        a !== null && typeof a === "object" && "name" in a
+          ? String((a as { name: unknown }).name)
+          : "",
+      )
+      .filter(Boolean)
+      .join(", ");
+    const externalUrls =
+      record.external_urls !== null &&
+      typeof record.external_urls === "object"
+        ? (record.external_urls as { spotify?: unknown })
+        : {};
+    return {
+      name: typeof record.name === "string" && record.name ? record.name : null,
+      artists: artists || null,
+      durationMs:
+        typeof record.duration_ms === "number" && record.duration_ms > 0
+          ? record.duration_ms
+          : null,
+      isExplicit:
+        typeof record.explicit === "boolean" ? record.explicit : null,
+      spotifyUrl:
+        typeof externalUrls.spotify === "string"
+          ? externalUrls.spotify
+          : null,
+    };
+  } catch {
+    return empty;
+  }
+}
+
 // Runs one now-playing observation. Returns an error string only for
 // transport/API failures; "not_connected" and "nothing_playing" are normal
 // outcomes that recordPlay stores as status updates.
@@ -249,12 +330,16 @@ export async function getNowPlayingObservation(): Promise<
     return { status: "nothing_playing" };
   }
   // Ad detection (mirrors the hosted version's poll instructions): an
-  // ad is playing when the payload's currently_playing_type is "ad",
-  // the item is an ad (type "ad" or a spotify:ad: URI), or playback is
-  // running (is_playing) but there is no track item with a name —
-  // Spotify serves ads without one. This runs before the track checks
-  // below so an ad can never be mistaken for "nothing playing" (which
-  // used to count toward the auto-pause and close sessions mid-listen).
+  // ad is playing ONLY when the payload's currently_playing_type is
+  // "ad", the item is an ad (type "ad" or a spotify:ad: URI), or
+  // playback is running (is_playing) but there is no item, or the
+  // item has no URI — Spotify serves ads without a track item. An
+  // item WITH a non-ad URI is a real track even when its name and
+  // artists were stripped and duration_ms is 0 (2026-12-18); the old
+  // "no name means ad" rule misread every such track as an ad break.
+  // This runs before the track checks below so an ad can never be
+  // mistaken for "nothing playing" (which used to count toward the
+  // auto-pause and close sessions mid-listen).
   const rawItem =
     "item" in data && data.item !== null && typeof data.item === "object"
       ? (data.item as { uri?: unknown; type?: unknown; name?: unknown })
@@ -268,7 +353,7 @@ export async function getNowPlayingObservation(): Promise<
           rawItem.uri.startsWith("spotify:ad:")))) ||
     ("is_playing" in data &&
       data.is_playing === true &&
-      (rawItem === null || typeof rawItem.name !== "string"));
+      (rawItem === null || typeof rawItem.uri !== "string"));
   if (isAd) {
     return { status: "connected", ad_playing: true };
   }
@@ -283,11 +368,11 @@ export async function getNowPlayingObservation(): Promise<
     duration_ms?: unknown;
     explicit?: unknown;
   };
-  if (typeof item.uri !== "string" || typeof item.name !== "string") {
+  if (typeof item.uri !== "string") {
     return { status: "nothing_playing" };
   }
   const artistsRaw = Array.isArray(item.artists) ? item.artists : [];
-  const artists = artistsRaw
+  let artists = artistsRaw
     .map((a) =>
       a !== null && typeof a === "object" && "name" in a ? String(a.name) : "",
     )
@@ -297,6 +382,26 @@ export async function getNowPlayingObservation(): Promise<
     item.external_urls !== null && typeof item.external_urls === "object"
       ? (item.external_urls as { spotify?: unknown })
       : {};
+  let trackName = typeof item.name === "string" ? item.name : "";
+  let durationMs =
+    typeof item.duration_ms === "number" && item.duration_ms > 0
+      ? item.duration_ms
+      : null;
+  let isExplicit = item.explicit === true;
+  let spotifyUrl =
+    typeof externalUrls.spotify === "string" ? externalUrls.spotify : null;
+  if (!trackName || !artists || durationMs === null) {
+    // Metadata was stripped from the now-playing item: resolve it
+    // from the catalog. Anything still missing is left for
+    // recordPlay's resolution (history cache, track-page meta tags,
+    // "Unknown track" placeholder as the last resort).
+    const details = await fetchTrackDetails(item.uri, token);
+    if (!trackName && details.name) trackName = details.name;
+    if (!artists && details.artists) artists = details.artists;
+    if (durationMs === null) durationMs = details.durationMs;
+    if (details.isExplicit !== null) isExplicit = details.isExplicit;
+    if (!spotifyUrl) spotifyUrl = details.spotifyUrl;
+  }
   const context =
     "context" in data && data.context !== null && typeof data.context === "object"
       ? (data.context as {
@@ -328,13 +433,11 @@ export async function getNowPlayingObservation(): Promise<
   return {
     status: "connected",
     track_uri: item.uri,
-    track_name: item.name,
+    track_name: trackName,
     artists,
-    spotify_url:
-      typeof externalUrls.spotify === "string" ? externalUrls.spotify : null,
-    duration_ms:
-      typeof item.duration_ms === "number" ? item.duration_ms : null,
-    is_explicit: item.explicit === true,
+    spotify_url: spotifyUrl,
+    duration_ms: durationMs,
+    is_explicit: isExplicit,
     playback_status: isPlaying ? "PLAYING" : "PAUSED",
     progress_ms:
       "progress_ms" in data && typeof data.progress_ms === "number"

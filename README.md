@@ -9,10 +9,14 @@ and end-to-end playlist sessions.
 
 This copy is licensed under the GNU General Public License v3 (or any later version); see License below.
 
+Verified end to end on 2026-10-28: typecheck clean, client builds, server serves the page and API, and a scripted sequence confirmed insert → paused-dedupe → session open/close → reports/search → bad-URL rejection → auto-pause → cron no-op → manual restart → delete.
+
+Updated 2026-11-11 to match the hosted tracker: ad-break handling and Sessions-tab grouping (both from the 2026-11-04 fix, see "Using it"), free-text fields capped at 1000 characters, and artwork URLs host-checked against Spotify's image CDNs. Re-verified the same day: typecheck clean, client builds, and a scripted sequence confirmed the ad-break behavior (no play logged, session stays open, auto-pause counter reset), session grouping, the 1000-character cap, and artwork host-check rejection.
+
 ## Requirements
 
 - **Bun** (the project pins `bun@1.3.10`; any recent Bun 1.x works).
-  Install from https://bun.sh (one command on all three Operating Systems.
+  Install from https://bun.sh (one command on all three Operating Systems).
 - **A free Spotify developer app** (for API access). See "Spotify setup".
 - **A browser** to open the local page.
 - No Node.js, database server, or hosting account needed. Storage is a
@@ -41,8 +45,7 @@ bun start
 # 6. Open http://127.0.0.1:3000 in your browser
 ```
 
-Keep the terminal running while you want tracking. The poll timer lives
-in the server process. Press Ctrl+C to stop it.
+Keep the terminal running while you want tracking. The poll timer lives in the server process. Press Ctrl+C to stop it.
 
 ## Spotify setup
 
@@ -60,10 +63,7 @@ in the server process. Press Ctrl+C to stop it.
    if Spotify rotates the refresh token, the new one is saved back
    automatically.
 
-Requested scopes: `user-read-playback-state` (see what's playing) and
-`playlist-read-private` (resolve playlist names for your private
-playlists). No playback control, no library changes, no data written to
-Spotify. This is a read-only app.
+Requested scopes: `user-read-playback-state` (see what's playing) and `playlist-read-private` (resolve playlist names for your private playlists). No playback control, no library changes, no data written to Spotify. This is a read-only app.
 
 ## Using it
 
@@ -100,20 +100,21 @@ Everyday notes:
 - Ad breaks don't stop tracking: when Spotify plays an ad, the check
   sees the break and the ad is never logged as a play. An open playlist
   session stays open across it, and the break counts as active
-  listening; a run of consecutive ads can't trip the 3-check
+  listening. A run of consecutive ads can't trip the 3-check
   auto-pause mid-session. During a break the Now Playing card shows
   "Ad break · tracking continues."
+- Stripped track metadata doesn't stop tracking either: Spotify
+  sometimes reports a playing track with its title and artist removed
+  from the feed (only the track link remains). The tracker recognizes
+  the track by its link and looks the title, artist, duration, and
+  cover art up itself, so the play is logged in full instead of being
+  mistaken for an ad break. If a lookup ever fails outright, the play
+  is logged as "Unknown track" and filled in by a later check.
 
 ## Data
 
-- The database is `tracker.db` in the project root (override with
-  `TRACKER_DB_FILE`). One row per distinct play; thousands of plays are
-  still well under a megabyte. Back it up by copying the file while the
-  server is stopped.
-- **Bringing your existing history:** copy `app.db` from the hosted
-  tracker over `tracker.db` before first start. The server detects the
-  existing schema and marks all migrations applied, so your plays,
-  sessions, and status carry over untouched.
+- The database is `tracker.db` in the project root (override with `TRACKER_DB_FILE`). One row per distinct play; thousands of plays are still well under a megabyte. Back it up by copying the file while the server is stopped.
+- **Bringing your existing history:** copy `app.db` from the hosted tracker over `tracker.db` before first start. The server detects the existing schema and marks all migrations applied, so your plays, sessions, and status carry over untouched.
 - `spotify-tokens.json` holds only the Spotify refresh token. NEVER SHARE IT OR COMMIT IT (it's gitignored, as is `.env`).
 
 ## Configuration
@@ -223,4 +224,4 @@ WITHOUT ANY WARRANTY; without even the implied warranty of
 MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
 General Public License for more details.
 
-Copyright (C) 2026 Robert Dreyer.
+Copyright (C) 2026 Robert W Dreyer.

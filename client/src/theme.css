@@ -1,7 +1,7 @@
 /*
  * Spotify Play Tracker - tracks your Spotify listening history, with full
  * per-playlist session reports.
- * Copyright (C) 2026 Robert Dreyer
+ * Copyright (C) 2026 Robert W Dreyer
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -50,6 +50,7 @@
   --dim: #5c6f61;
   --border: #cfdcc9;
   --accent: #0e9e4a;
+  --on-accent: #ffffff;
   --accent-ink: #ffffff;
   --amber: #a86e00;
   --danger: #b3352b;
@@ -70,6 +71,7 @@
     --dim: #93a398;
     --border: #263229;
     --accent: #1ed760;
+    --on-accent: #06130b;
     --accent-ink: #06130b;
     --amber: #f5b841;
     --danger: #ff7a6b;

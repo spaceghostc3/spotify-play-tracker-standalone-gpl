@@ -1,7 +1,7 @@
 /*
  * Spotify Play Tracker - tracks your Spotify listening history, with full
  * per-playlist session reports.
- * Copyright (C) 2026 Robert Dreyer
+ * Copyright (C) 2026 Robert W Dreyer
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -1092,7 +1092,13 @@ export function App() {
                 stays open across the break, and the ad resets — rather
                 than counts toward — the three inactive checks that pause
                 automatic checking, so a run of consecutive ads can't stop
-                the tracker in the middle of a session.
+                the tracker in the middle of a session. Spotify also
+                sometimes reports a playing track with its title and
+                artist stripped out of the feed; when that happens, the
+                tracker recognizes the track by its Spotify link and
+                looks the title, artist, and cover art up itself, so the
+                play is still logged in full instead of being mistaken
+                for an ad break.
               </p>
             </footer>
           </>

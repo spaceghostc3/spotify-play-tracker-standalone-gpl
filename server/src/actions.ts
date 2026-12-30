@@ -1,7 +1,7 @@
 /*
  * Spotify Play Tracker - tracks your Spotify listening history, with full
  * per-playlist session reports.
- * Copyright (C) 2026 Robert Dreyer
+ * Copyright (C) 2026 Robert W Dreyer
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -24,7 +24,7 @@
 //   - ctx.db            -> a Drizzle + libSQL database passed in as `db`
 //   - ctx.agent.spawnTask (Spotify connector CLI) -> getNowPlayingObservation()
 //     in spotify.ts, which calls the Spotify Web API directly
-//   - ctx.executePrivileged (oEmbed artwork) -> fetchTrackArtwork() in
+//   - ctx.executePrivileged (track metadata) -> fetchTrackMetadata() in
 //     artwork.ts, a plain fetch
 //   - ctx.invalidateQueries() -> dropped (the browser client refetches
 //     with react-query after each mutation)
@@ -59,6 +59,20 @@
 //   session rows (by an ad break, a pause, or a brief gap under ~30
 //   minutes) into a single entry. All reads serve from the local
 //   database only and render the last-checked time.
+//   Stripped track metadata (2026-12-18): Spotify started stripping
+//   the track metadata from now-playing responses — the item carries
+//   only its URI/URL and duration_ms 0, with no name and no artists.
+//   The old ad rule ("playing but no item with a name") read every
+//   real track as an ad break, so nothing was logged. Now an item
+//   with a non-ad URI is always a real track, however bare: spotify.ts
+//   resolves what it can via GET /v1/tracks/{id}, and recordPlay fills
+//   any still-missing title/artists/artwork from earlier plays of the
+//   same track, then from the track page's public meta tags (see
+//   artwork.ts). If resolution fails entirely the play is still
+//   logged under an "Unknown track" placeholder (session continuity
+//   and dedupe key on the URI, not the name) and backfilled by a
+//   later poll once resolution succeeds. A duration_ms of 0 means
+//   "unknown" and is stored as null, never as a zero-length track.
 //
 // Access control: this server binds to localhost by default (see
 // server.ts) and carries no in-code authentication, mirroring the
@@ -68,7 +82,7 @@
 
 import { asc, desc, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
-import { fetchTrackArtwork, isSpotifyArtworkUrl } from "./artwork";
+import { fetchTrackMetadata, isSpotifyArtworkUrl } from "./artwork";
 import type { Db } from "./db";
 import * as schema from "./schema";
 import { getNowPlayingObservation } from "./spotify";
@@ -215,6 +229,25 @@ function toPlay(row: PlayRow): PlayOut {
 // a manual check restarts them.
 const AUTO_PAUSE_THRESHOLD = 3;
 
+// Name stored for a play whose title could not be resolved from the
+// poll payload, earlier plays of the same track, or the track page's
+// meta tags (see the stripped-metadata note at the top). The play is
+// still logged — dedupe and sessions key on the track URI — and a
+// later poll backfills the real title once resolution succeeds.
+const UNKNOWN_TRACK_NAME = "Unknown track";
+
+function isPlaceholderPlay(row: { trackName: string; artists: string }): boolean {
+  return row.trackName === UNKNOWN_TRACK_NAME && row.artists === "";
+}
+
+// Canonical page URL for a track/episode URI, used to resolve stripped
+// metadata when the observation carried no spotify_url. The ID charset
+// is restricted so nothing unvalidated reaches the metadata fetcher.
+function spotifyUrlFromUri(uri: string): string | null {
+  const match = uri.match(/^spotify:(track|episode):([A-Za-z0-9]+)$/);
+  return match ? `https://open.spotify.com/${match[1]}/${match[2]}` : null;
+}
+
 // Fragments of one continuous playlist listen that were split by an ad
 // break, a pause, or a brief gap in the checks are grouped into a single
 // Sessions-tab entry when the idle gap between them is within this
@@ -286,7 +319,11 @@ const recordPlayRequest = z.object({
   ad_playing: z.boolean().default(false),
   track_uri: z.string().min(1).max(200).optional(),
   // Free-text fields capped at 1000 characters (see textCap above).
-  track_name: textCap.min(1).optional(),
+  // track_name may be omitted or empty when Spotify strips it from
+  // the now-playing payload; recordPlay resolves it (see the
+  // stripped-metadata note at the top) instead of rejecting the
+  // whole observation.
+  track_name: textCap.optional(),
   artists: textCap.default(""),
   spotify_url: spotifyUrlSchema,
   duration_ms: z.number().int().nonnegative().nullable().optional(),
@@ -650,8 +687,12 @@ export async function recordPlay(
   let deduped = false;
   let playId: number | null = null;
 
-  const hasTrack =
-    args.status === "connected" && args.track_uri && args.track_name;
+  // A track is observed when the check reports a track URI — the
+  // name is NOT required. Spotify strips name/artists/duration from
+  // now-playing (2026-12-18), and requiring a name here is what
+  // misread every real track as an ad break. Missing fields are
+  // resolved below.
+  const hasTrack = args.status === "connected" && Boolean(args.track_uri);
   // Defense in depth: if an ad ever arrives dressed as a track (ad
   // items can carry a name), a spotify:ad: URI still means ad break —
   // ads must never become play rows.
@@ -659,7 +700,14 @@ export async function recordPlay(
     args.ad_playing ||
     (typeof args.track_uri === "string" &&
       args.track_uri.startsWith("spotify:ad:"));
-  const trackObserved = !adBreak && Boolean(hasTrack);
+  const trackObserved = !adBreak && hasTrack;
+
+  // Resolved track fields for the status snapshot, filled in when a
+  // track is observed (see the resolution block below).
+  let resolvedName: string | null = null;
+  let resolvedArtists = "";
+  let resolvedDurationMs: number | null = null;
+  let resolvedSpotifyUrl: string | null = null;
   const isPlaylistContext = (uri: string | null | undefined) =>
     typeof uri === "string" && uri.startsWith("spotify:playlist:");
 
@@ -715,7 +763,54 @@ export async function recordPlay(
 
   if (trackObserved) {
     const trackUri = args.track_uri as string;
-    const trackName = args.track_name as string;
+
+    // Resolve any metadata Spotify stripped from the payload.
+    // Order: what the check reported, then earlier plays of the
+    // same track already in the history, then the track page's
+    // public meta tags via fetchTrackMetadata. A duration of 0
+    // means unknown, not a zero-length track.
+    resolvedSpotifyUrl = args.spotify_url ?? spotifyUrlFromUri(trackUri);
+    let name = args.track_name?.trim() ? args.track_name.trim() : null;
+    let artists = args.artists.trim() ? args.artists : null;
+    let durationMs =
+      args.duration_ms && args.duration_ms > 0 ? args.duration_ms : null;
+    let artworkUrl: string | null = null;
+
+    const cachedRows = await db
+      .select()
+      .from(schema.plays)
+      .where(eq(schema.plays.trackUri, trackUri))
+      .orderBy(desc(schema.plays.observedAt), desc(schema.plays.id))
+      .limit(50);
+    for (const row of cachedRows) {
+      if (!name && !isPlaceholderPlay(row)) name = row.trackName;
+      if (!artists && row.artists) artists = row.artists;
+      if (!durationMs && row.durationMs && row.durationMs > 0) {
+        durationMs = row.durationMs;
+      }
+      if (!artworkUrl) artworkUrl = safeArtworkUrl(row.artworkUrl);
+      if (name && artists && durationMs && artworkUrl) break;
+    }
+
+    let metadataAttempted = false;
+    const fetchMetadata = async () => {
+      if (metadataAttempted || !resolvedSpotifyUrl) return;
+      metadataAttempted = true;
+      try {
+        const meta = await fetchTrackMetadata(resolvedSpotifyUrl);
+        if (!name && meta.title) name = meta.title;
+        if (!artists && meta.artists) artists = meta.artists;
+        if (!artworkUrl) artworkUrl = safeArtworkUrl(meta.thumbnailUrl);
+      } catch {
+        // Resolution is best-effort: the placeholder below keeps
+        // the play logged, and a later poll retries.
+      }
+    };
+    if (!name || !artists) await fetchMetadata();
+
+    resolvedName = name ?? UNKNOWN_TRACK_NAME;
+    resolvedArtists = artists ?? "";
+    resolvedDurationMs = durationMs;
 
     // Session bookkeeping: a playlist-context track belongs to the
     // open session for that playlist, opening one if needed.
@@ -755,7 +850,10 @@ export async function recordPlay(
 
     if (last && last.trackUri === trackUri && last.endedAt === null) {
       const elapsed = now.getTime() - last.observedAt.getTime();
-      const duration = last.durationMs ?? args.duration_ms ?? 0;
+      const duration =
+        (last.durationMs && last.durationMs > 0
+          ? last.durationMs
+          : durationMs) ?? 0;
       // A paused observation of the same track whose progress has
       // not advanced past where the stored play left it is the
       // same play sitting paused, however long it has been sitting:
@@ -792,6 +890,18 @@ export async function recordPlay(
             contextUrl: args.context_url ?? last.contextUrl,
             contextUri: args.context_uri ?? last.contextUri,
             sessionId: last.sessionId ?? sessionId,
+            // Backfill anything that was unresolved when this play
+            // was first logged (stripped-metadata placeholder,
+            // missing artists/duration/artwork) now that a later
+            // poll resolved it.
+            ...(isPlaceholderPlay(last) && name ? { trackName: name } : {}),
+            ...(!last.artists && artists ? { artists } : {}),
+            ...((!last.durationMs || last.durationMs <= 0) && durationMs
+              ? { durationMs }
+              : {}),
+            ...(!safeArtworkUrl(last.artworkUrl) && artworkUrl
+              ? { artworkUrl }
+              : {}),
           })
           .where(eq(schema.plays.id, last.id));
         deduped = true;
@@ -806,35 +916,18 @@ export async function recordPlay(
           .set({ endedAt: now })
           .where(eq(schema.plays.id, last.id));
       }
-      // Reuse artwork already cached for this track, if any — but
-      // only a URL that passes the Spotify-CDN host check (see
-      // safeArtworkUrl above); anything else is dropped.
-      const artRows = await db
-        .select({ artworkUrl: schema.plays.artworkUrl })
-        .from(schema.plays)
-        .where(eq(schema.plays.trackUri, trackUri))
-        .limit(50);
-      let artworkUrl =
-        artRows.find(
-          (r) => r.artworkUrl !== null && isSpotifyArtworkUrl(r.artworkUrl),
-        )?.artworkUrl ?? null;
-      if (artworkUrl === null && args.spotify_url) {
-        try {
-          artworkUrl = await fetchTrackArtwork(args.spotify_url);
-        } catch {
-          // Artwork is decorative: a failed lookup just leaves the
-          // typographic tile in place.
-          artworkUrl = null;
-        }
-      }
+      // Artwork comes from the cache scan above; if still missing,
+      // one metadata fetch (page meta / oEmbed) fills it — the same
+      // call that resolves a stripped title/artists.
+      if (artworkUrl === null) await fetchMetadata();
       const inserted = await db
         .insert(schema.plays)
         .values({
           trackUri,
-          trackName,
-          artists: args.artists,
-          spotifyUrl: args.spotify_url ?? null,
-          durationMs: args.duration_ms ?? null,
+          trackName: resolvedName,
+          artists: resolvedArtists,
+          spotifyUrl: resolvedSpotifyUrl,
+          durationMs,
           isExplicit: args.is_explicit,
           playbackStatus: args.playback_status,
           progressMs: args.progress_ms ?? null,
@@ -849,18 +942,33 @@ export async function recordPlay(
         .returning({ id: schema.plays.id });
       recorded = true;
       playId = inserted[0]?.id ?? null;
-      if (artworkUrl !== null) {
-        // Backfill earlier plays of the same track that have no art.
+      if (name || artists || durationMs || artworkUrl) {
+        // Backfill earlier plays of the same track that were
+        // logged before this metadata was known (placeholder
+        // title, missing artists/duration/artwork).
         const stale = await db
-          .select({ id: schema.plays.id })
+          .select()
           .from(schema.plays)
           .where(eq(schema.plays.trackUri, trackUri))
           .limit(200);
         for (const row of stale) {
-          await db
-            .update(schema.plays)
-            .set({ artworkUrl })
-            .where(eq(schema.plays.id, row.id));
+          if (row.id === playId) continue;
+          const fill = {
+            ...(isPlaceholderPlay(row) && name ? { trackName: name } : {}),
+            ...(!row.artists && artists ? { artists } : {}),
+            ...((!row.durationMs || row.durationMs <= 0) && durationMs
+              ? { durationMs }
+              : {}),
+            ...(!safeArtworkUrl(row.artworkUrl) && artworkUrl
+              ? { artworkUrl }
+              : {}),
+          };
+          if (Object.keys(fill).length > 0) {
+            await db
+              .update(schema.plays)
+              .set(fill)
+              .where(eq(schema.plays.id, row.id));
+          }
         }
       }
     }
@@ -902,12 +1010,12 @@ export async function recordPlay(
   const statusValues = {
     status: adBreak ? "ad_break" : args.status,
     lastCheckedAt: now,
-    currentTrackName: trackObserved ? (args.track_name as string) : null,
-    currentArtists: trackObserved ? args.artists : null,
-    currentTrackUrl: trackObserved ? (args.spotify_url ?? null) : null,
+    currentTrackName: trackObserved ? resolvedName : null,
+    currentArtists: trackObserved ? resolvedArtists || null : null,
+    currentTrackUrl: trackObserved ? resolvedSpotifyUrl : null,
     currentPlaybackStatus: trackObserved ? args.playback_status : null,
     currentProgressMs: trackObserved ? (args.progress_ms ?? null) : null,
-    currentDurationMs: trackObserved ? (args.duration_ms ?? null) : null,
+    currentDurationMs: trackObserved ? resolvedDurationMs : null,
     currentContextName: trackObserved ? (args.context_name ?? null) : null,
     currentContextUri: trackObserved ? (args.context_uri ?? null) : null,
     note: args.note ?? null,
@@ -993,7 +1101,11 @@ export async function refreshNowPlaying(
     message =
       "Checked — Spotify is playing an ad. It isn't logged as a play, and any open playlist session stays open across the break.";
   } else {
-    message = `Checked — now playing "${observation.track_name}" by ${observation.artists || "unknown artist"}.`;
+    // Prefer the resolved snapshot: the observation's own track_name
+    // may be empty when Spotify stripped the metadata and recordPlay
+    // resolved the real title.
+    const snapshot = afterRows[0];
+    message = `Checked — now playing "${snapshot?.currentTrackName || observation.track_name || UNKNOWN_TRACK_NAME}" by ${snapshot?.currentArtists || observation.artists || "unknown artist"}.`;
   }
   if (wasPaused && args.source === "manual") {
     message = `Tracking restarted — automatic checks are back on. ${message}`;
